@@ -91,6 +91,8 @@ class OaseDataUpdateCoordinator(DataUpdateCoordinator[Inventory]):
         self._supported_pids: dict[int, tuple[int, ...]] = {}
         # Local patch: last SFC byte (PID 0x8038) read per device number.
         self.sfc_raw: dict[int, int | None] = {}
+        # Local patch: last "on" mode byte (0x19/0xA5) per pump, restored on switch-on.
+        self.sfc_last_on: dict[int, int] = {}
         # Local patch: live values of ProfiClear drum filters per device number.
         self.filter_data: dict[int, dict[str, Any]] = {}
         # Local patch: pump RDM sensor definitions / values.
@@ -196,6 +198,8 @@ class OaseDataUpdateCoordinator(DataUpdateCoordinator[Inventory]):
                     _LOGGER.debug("RDM SFC read failed for %s: %s", number, err)
                     continue
                 self.sfc_raw[number] = data[0] if data else None
+                if data and data[0] in (SFC_ON, SFC_OFF):
+                    self.sfc_last_on[number] = data[0]
 
     async def _async_patch_device(self, gateway_id: str, device: Device) -> Device:
         """Return ``device`` with pump/LED state + diagnostics from live RDM reads."""

@@ -21,6 +21,25 @@ _LOGGER = logging.getLogger(__name__)
 # EGC Controller Cloud (e.g. AquaMax Eco Titanium 31.000) NACK FULL_OFF (0x00)
 # with DATA_OUT_OF_RANGE; they accept STANDBY (0x02). Upstream issue #3.
 _POWER_STATE_STANDBY = 0x02
+# Local patch (2026-12-01): captured from the OASE app on a Titanium 31.000.
+# The app does not use POWER_STATE at all: it switches the pump via PID 0x8038
+# (operating mode) - off = 0x00, on = previous mode (0x19 SFC off / 0xA5 SFC on).
+# POWER_STATE stays 0xFF and the power level (0x8039) is kept.
+_MODE_OFF = 0x00
+
+
+def _mode_pump(coordinator, number) -> bool:
+    """True when the pump is switched via PID 0x8038 (pumps with SFC)."""
+    return coordinator.sfc_raw.get(number) is not None
+
+
+def _restore_mode(coordinator, device) -> int:
+    """Mode byte to write when switching on (last live value, else cloud fcStatus)."""
+    last = coordinator.sfc_last_on.get(device.device_number)
+    if last in (SFC_ON, SFC_OFF):
+        return last
+    fc = (device.pump_state.fc_status or "").lower() if device.pump_state else ""
+    return SFC_ON if fc == "sfcon" else SFC_OFF
 
 # (socket index 1-3, translation key, O-Net socket channel)
 _SOCKETS: tuple[tuple[int, str, onet.Socket], ...] = (
@@ -139,6 +158,9 @@ class OaseDeviceSwitch(OaseDeviceEntity, SwitchEntity):
         device = self.device
         if device is None or device.pump_state is None:
             return None
+        raw = self.coordinator.sfc_raw.get(device.device_number)
+        if raw is not None:
+            return raw != _MODE_OFF
         return device.pump_state.device_on
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -156,7 +178,24 @@ class OaseDeviceSwitch(OaseDeviceEntity, SwitchEntity):
                 translation_domain=DOMAIN, translation_key="command_failed"
             )
         client = self.coordinator.client
+        number = device.device_number
         try:
+            if _mode_pump(self.coordinator, number):
+                # same as the OASE app: PID 0x8038 = 0x00 (off) / previous mode (on)
+                if on:
+                    value = _restore_mode(self.coordinator, device)
+                else:
+                    current = self.coordinator.sfc_raw.get(number)
+                    if current not in (None, _MODE_OFF):
+                        self.coordinator.sfc_last_on[number] = current
+                    value = _MODE_OFF
+                await client.async_rdm_set(
+                    self._gateway_id, rdm.Uid.for_device(number), SFC_PID, bytes([value])
+                )
+                self.coordinator.sfc_raw[number] = value
+                self.coordinator.apply_pump_update(self._device_id, device_on=on)
+                await self.coordinator.async_request_refresh()
+                return
             try:
                 await client.async_set_device_on(self._gateway_id, device.device_number, on)
             except OaseResponseError:
@@ -187,6 +226,8 @@ class OaseSfcSwitch(OaseDeviceEntity, SwitchEntity):
 
     Writes RDM PID 0x8038 with exactly the bytes the OASE app sends
     (on 0xA5, off 0x19) and reads the live value back on every poll.
+    0x00 in that PID means the pump itself is off: then the SFC choice is only
+    remembered and applied when the pump is switched on again.
     """
 
     _attr_name = "SFC"
@@ -209,6 +250,8 @@ class OaseSfcSwitch(OaseDeviceEntity, SwitchEntity):
         if device is None:
             return None
         raw = self.coordinator.sfc_raw.get(device.device_number)
+        if raw == _MODE_OFF:
+            raw = _restore_mode(self.coordinator, device)
         if raw == SFC_ON:
             return True
         if raw == SFC_OFF:
@@ -231,6 +274,11 @@ class OaseSfcSwitch(OaseDeviceEntity, SwitchEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="command_failed"
             )
+        if self.coordinator.sfc_raw.get(device.device_number) == _MODE_OFF:
+            # pump is off: writing the mode would switch it on - only remember it
+            self.coordinator.sfc_last_on[device.device_number] = value
+            self.async_write_ha_state()
+            return
         try:
             await self.coordinator.client.async_rdm_set(
                 self._gateway_id,
