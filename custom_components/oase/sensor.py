@@ -91,6 +91,20 @@ async def async_setup_entry(
             # Operating-hours counter is available on any EGC device (pump or LED).
             if device.device_number is not None:
                 entities.append(OaseOperatingHoursSensor(coordinator, gateway.id, device.id))
+    # Local patch: ProfiClear drum filter entities
+    from . import _filter
+
+    entities.extend(_filter.entities_for(coordinator, "sensor"))
+    from . import _errors
+
+    entities.extend(_errors.entities_for(coordinator, "sensor"))
+    from . import _rinses
+
+    entities.extend(_rinses.entities_for(coordinator))
+    # Local patch: built-in RDM sensors of pumps
+    from . import _rdmsensors
+
+    entities.extend(await _rdmsensors.async_entities(coordinator))
     async_add_entities(entities)
 
 

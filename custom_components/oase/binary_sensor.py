@@ -28,6 +28,13 @@ async def async_setup_entry(
             if device.id is None:
                 continue
             entities.append(OaseDeviceConnectivity(coordinator, gateway.id, device.id))
+    # Local patch: ProfiClear drum filter entities
+    from . import _filter
+
+    entities.extend(_filter.entities_for(coordinator, "binary_sensor"))
+    from . import _errors
+
+    entities.extend(_errors.entities_for(coordinator, "binary_sensor"))
     async_add_entities(entities)
 
 

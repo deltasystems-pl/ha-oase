@@ -16,6 +16,7 @@ PLATFORMS: Final[list[Platform]] = [
     Platform.SELECT,
     Platform.BINARY_SENSOR,
     Platform.SENSOR,
+    Platform.BUTTON,  # local patch: ProfiClear manual rinse
 ]
 
 #: How often to poll the OASE cloud for fresh inventory/state (seconds).

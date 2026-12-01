@@ -31,6 +31,11 @@ from .const import CONF_EMAIL, CONF_PASSWORD, CONF_TOKEN_DATA, DEFAULT_SCAN_INTE
 
 _LOGGER = logging.getLogger(__name__)
 
+#: Local patch (2026-12-01): SFC setting of AquaMax Eco Titanium pumps.
+SFC_PID = 0x8038
+SFC_ON = 0xA5
+SFC_OFF = 0x19
+
 type OaseConfigEntry = ConfigEntry[OaseRuntimeData]
 type _PumpRead = Callable[[OaseCloudClient, str, int], Awaitable[Any]]
 
@@ -84,6 +89,20 @@ class OaseDataUpdateCoordinator(DataUpdateCoordinator[Inventory]):
         self._software_versions: dict[int, str | None] = {}
         self._declared_pids: dict[int, tuple[int, ...]] = {}
         self._supported_pids: dict[int, tuple[int, ...]] = {}
+        # Local patch: last SFC byte (PID 0x8038) read per device number.
+        self.sfc_raw: dict[int, int | None] = {}
+        # Local patch: live values of ProfiClear drum filters per device number.
+        self.filter_data: dict[int, dict[str, Any]] = {}
+        # Local patch: pump RDM sensor definitions / values.
+        self.rdm_sensor_defs: dict[tuple[str, int], list] = {}
+        self.rdm_sensor_values: dict[tuple[int, int], int] = {}
+        # Local patch: cloud error history per device number.
+        self.device_errors: dict[int, list] = {}
+        self.errors_polled_at: float = -1e9
+        self.errors_variant: int | None = None
+        from ._rinses import RinseTracker
+
+        self.rinse_tracker = RinseTracker(hass)
 
     async def _async_update_data(self) -> Inventory:
         """Fetch the latest inventory, mapping library errors to HA errors."""
@@ -95,6 +114,20 @@ class OaseDataUpdateCoordinator(DataUpdateCoordinator[Inventory]):
             raise UpdateFailed(str(err)) from err
 
         inventory = await self._async_refresh_egc_states(inventory)
+        await self._async_read_sfc(inventory)
+        await self._async_read_filters(inventory)
+        # Local patch: classify filter rinses (dirt / forced / manual)
+        from . import _rinses
+
+        await _rinses.async_process(self)
+        # Local patch: built-in RDM sensors of pumps (e.g. internal temperature)
+        from . import _rdmsensors
+
+        await _rdmsensors.async_read_values(self)
+        # Local patch: device error history from the cloud (every 5 min)
+        from . import _errors
+
+        await _errors.async_poll(self, inventory)
 
         # A refresh may have rotated the refresh token; persist it if so.
         self._persist_token_data()
@@ -112,11 +145,57 @@ class OaseDataUpdateCoordinator(DataUpdateCoordinator[Inventory]):
         gateways = []
         for gateway in inventory.gateways:
             devices = list(gateway.devices)
-            if gateway.is_online:
+            # Local patch: only poll gateways that are enabled in HA (customer
+            # gateways shared with this account are disabled by the user).
+            if gateway.is_online and self.gateway_enabled(gateway.id):
                 for i, device in enumerate(devices):
                     devices[i] = await self._async_patch_device(gateway.id, device)
             gateways.append(replace(gateway, devices=devices))
         return replace(inventory, gateways=gateways)
+
+    def gateway_enabled(self, gateway_id: str) -> bool:
+        """Local patch: False when the gateway's HA device is disabled."""
+        from homeassistant.helpers import device_registry as dr
+
+        device = dr.async_get(self.hass).async_get_device(identifiers={(DOMAIN, gateway_id)})
+        return device is None or device.disabled_by is None
+
+    async def _async_read_filters(self, inventory: Inventory) -> None:
+        """Local patch (2026-12-01): read ProfiClear drum filter values live."""
+        from . import _filter
+
+        for gateway in inventory.gateways:
+            if not gateway.is_online or not self.gateway_enabled(gateway.id):
+                continue
+            for device in gateway.devices:
+                if _filter.is_filter(device) and device.is_connected:
+                    self.filter_data[device.device_number] = await _filter.async_read(
+                        self.client, gateway.id, device.device_number
+                    )
+
+    async def _async_read_sfc(self, inventory: Inventory) -> None:
+        """Local patch (2026-12-01): read the SFC setting (RDM PID 0x8038) live.
+
+        Captured from the OASE app on an AquaMax Eco Titanium 31.000:
+        SFC on -> 0xA5, SFC off -> 0x19. Only pumps whose cloud fcStatus is
+        SfcOn/SfcOff are read.
+        """
+        for gateway in inventory.gateways:
+            if not gateway.is_online or not self.gateway_enabled(gateway.id):
+                continue
+            for device in gateway.devices:
+                state = device.pump_state
+                number = device.device_number
+                if number is None or state is None or not (state.fc_status or "").lower().startswith("sfc"):
+                    continue
+                try:
+                    data = await self.client.async_rdm_get(
+                        gateway.id, rdm.Uid.for_device(number), SFC_PID
+                    )
+                except OaseError as err:
+                    _LOGGER.debug("RDM SFC read failed for %s: %s", number, err)
+                    continue
+                self.sfc_raw[number] = data[0] if data else None
 
     async def _async_patch_device(self, gateway_id: str, device: Device) -> Device:
         """Return ``device`` with pump/LED state + diagnostics from live RDM reads."""
