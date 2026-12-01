@@ -35,6 +35,10 @@ async def async_setup_entry(
                     OaseRgbSpeedNumber(coordinator, gateway.id, device.id, channel)
                     for channel in range(1, len(device.led_channels) + 1)
                 )
+    # Local patch: ProfiClear drum filter entities
+    from . import _filter
+
+    entities.extend(_filter.entities_for(coordinator, "number"))
     async_add_entities(entities)
 
 
